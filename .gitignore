@@ -1,0 +1,11 @@
+outputs/
+*.zarr/
+*.db
+*.sqlite
+__pycache__/
+*.pyc
+.DS_Store
+*.pdf
+*.png
+*.csv
+!config_example.yaml
