@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -30,29 +31,30 @@ def load_config(path):
         return yaml.safe_load(f)
 
 
-def paginated_annotations(ds, tag, xy_index, t):
-    """Fetch all annotations for a given well XY index and timepoint."""
-    import nimbusimage as ni
-    offset, anns = 0, []
+def fetch_all_annotations(ds, tag, xy_index):
+    """Fetch all annotations for a well in one paginated pass; return dict keyed by NimbusImage t index."""
+    offset, all_anns = 0, []
     while True:
         batch = ds.annotations.list(tags=[tag], limit=500, offset=offset)
         if not batch:
             break
-        anns.extend(batch)
-        offset += 500
+        all_anns.extend(batch)
+        offset += len(batch)
 
-    # Filter to this well (location.xy == xy_index) and timepoint
-    well_anns = [a for a in anns if a.location.xy == xy_index and a.location.t == t]
-
-    # Deduplicate (double-submitted jobs produce identical annotation sets)
-    seen, unique = set(), []
-    for ann in well_anns:
+    # Group by timepoint and deduplicate within each timepoint
+    by_t = defaultdict(lambda: {"seen": set(), "anns": []})
+    for ann in all_anns:
+        if ann.location.xy != xy_index:
+            continue
+        ni_t = ann.location.t
         coords = ann.coordinates
         key = (round(coords[0]["x"]), round(coords[0]["y"]))
-        if key not in seen:
-            seen.add(key)
-            unique.append(ann)
-    return unique
+        entry = by_t[ni_t]
+        if key not in entry["seen"]:
+            entry["seen"].add(key)
+            entry["anns"].append(ann)
+
+    return {ni_t: v["anns"] for ni_t, v in by_t.items()}
 
 
 def rasterise_frame(anns, H, W):
@@ -75,6 +77,12 @@ def erase_boundaries(label_img):
     return out
 
 
+class _Ann:
+    """Minimal annotation wrapper for re-rasterising from cached JSON."""
+    def __init__(self, coords):
+        self.coordinates = coords
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
@@ -94,11 +102,7 @@ def main():
     output_dir = Path(cfg["paths"]["output_root"]) / plate / well
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    import nimbusimage as ni
-    client = ni.connect()
-    ds = client.get_dataset(folder_id)
-
-    # Find all timepoints present for this well
+    # Discover phase images and build the (sequential zarr index, NimbusImage t index, path) table
     incucyte_root = Path(cfg["paths"]["incucyte_root"]) / plate
     pattern = re.compile(rf"phase_{well}_1_(\d+d\d+h\d+m)\.tif")
 
@@ -106,40 +110,52 @@ def main():
         m = re.match(r"(\d+)d(\d+)h(\d+)m", s)
         return int(m.group(1)) * 24 + int(m.group(2)) + int(m.group(3)) / 60
 
+    # entries: (hours, file_index, path) sorted by acquisition time
+    # file_index == NimbusImage t index (both are 0-based positions in the time series)
     entries = sorted(
         [(parse_hours(m.group(1)), i, f)
          for i, f in enumerate(sorted(incucyte_root.iterdir()))
          if (m := pattern.match(f.name))],
         key=lambda x: x[0],
     )
-    seq_entries = [(h, f) for h, i, f in entries if i not in skip_indices]
+    # Keep original NimbusImage index (ni_t) alongside the sequential zarr index (t)
+    seq_entries = [(h, ni_t, f) for h, ni_t, f in entries if ni_t not in skip_indices]
     T = len(seq_entries)
     print(f"Well={well}  T={T} timepoints (skipped indices: {skip_indices})")
+
+    # Fetch any missing annotation JSON files in a single NimbusImage pass
+    missing_ni_t = [ni_t for _, ni_t, _ in seq_entries
+                    if not (output_dir / f"annotations_t{ni_t}.json").exists()]
+    if missing_ni_t:
+        print(f"Fetching annotations from NimbusImage ({len(missing_ni_t)} timepoints missing) …")
+        import nimbusimage as ni
+        client = ni.connect()
+        ds = client.get_dataset(folder_id)
+        anns_by_t = fetch_all_annotations(ds, tag, xy_index)
+        for ni_t, anns in anns_by_t.items():
+            ann_file = output_dir / f"annotations_t{ni_t}.json"
+            if not ann_file.exists():
+                with open(ann_file, "w") as f:
+                    json.dump([a.coordinates for a in anns], f)
+        print(f"  Cached annotation JSON for {len(anns_by_t)} timepoints")
+    else:
+        print("All annotation JSON files already cached — skipping NimbusImage fetch.")
 
     zarr_path = output_dir / "labels.zarr"
     store = zarr.open(str(zarr_path), mode="w", shape=(T, H, W),
                       chunks=(1, H, W), dtype="int32")
 
-    for t, (time_h, _) in enumerate(seq_entries):
-        print(f"  t={t} ({time_h:.0f}h): fetching annotations …", flush=True)
-        ann_file = output_dir / f"annotations_t{t}.json"
-
-        if ann_file.exists():
-            with open(ann_file) as f:
-                raw = json.load(f)
-            # Re-rasterise from cached JSON
-            class _Ann:
-                def __init__(self, coords): self.coordinates = coords
-            anns = [_Ann(a) for a in raw]
-        else:
-            anns = paginated_annotations(ds, tag, xy_index, t)
-            with open(ann_file, "w") as f:
-                json.dump([a.coordinates for a in anns], f)
+    for t, (time_h, ni_t, _) in enumerate(seq_entries):
+        ann_file = output_dir / f"annotations_t{ni_t}.json"
+        with open(ann_file) as f:
+            raw = json.load(f)
+        anns = [_Ann(a) for a in raw]
 
         frame = rasterise_frame(anns, H, W)
         frame = erase_boundaries(frame)
         store[t] = frame
-        print(f"    {len(anns)} cells → {int((frame > 0).sum()):,} foreground px")
+        print(f"  t={t} (NI t={ni_t}, {time_h:.0f}h): {len(anns)} cells → "
+              f"{int((frame > 0).sum()):,} foreground px")
 
     print(f"\nSaved → {zarr_path}  shape={store.shape}")
 
