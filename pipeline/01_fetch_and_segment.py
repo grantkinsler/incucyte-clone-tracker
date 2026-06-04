@@ -3,8 +3,8 @@ Step 1 — Fetch cellpose annotations from NimbusImage and build labels.zarr.
 
 For each timepoint, polygon annotations are rasterised into integer label
 masks and saved as a single zarr array of shape (T, H, W).  A 2-pixel
-boundary is erased between touching cells so that ultrack can distinguish
-them as separate nodes.
+boundary is erased between touching cells so that they are distinguished
+as separate objects in downstream analysis.
 
 Requires NI_API_URL and NI_API_KEY environment variables (set in ~/.zshrc).
 

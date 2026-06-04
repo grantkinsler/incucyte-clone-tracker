@@ -1,12 +1,12 @@
 """
-Step 4 — Clone gallery for visual QC.
+Step 3 — Clone gallery for visual QC.
 
 Generates a PNG gallery where each row is one clone and each column is a
 timepoint.  The focus clone is highlighted in colour; other clones in the
 crop are dimmed; unassigned cells are grey.
 
 Usage:
-    python pipeline/04_gallery.py --config config.yaml --well A3 [--seed 42]
+    python pipeline/03_gallery.py --config config.yaml --well A3 [--seed 42]
 """
 
 import argparse

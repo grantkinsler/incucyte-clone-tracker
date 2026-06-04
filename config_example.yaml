@@ -2,8 +2,8 @@
 # Copy to config.yaml and fill in your paths and parameters.
 
 experiment:
-  name: "eGRK1059"
-  plate_folder: "2026-05-15_eGRK1059_Tag1Plate1_SORTED"
+  name: "my_experiment"
+  plate_folder: "YYYY-MM-DD_ExperimentName_Plate1"
 
 paths:
   # Directory containing phase_WELL_1_*.tif incucyte images
