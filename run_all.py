@@ -4,20 +4,17 @@ Run the full clone-tracking pipeline for one or all wells.
 Usage:
     python run_all.py --config config.yaml --well A3
     python run_all.py --config config.yaml          # all wells in config
-    python run_all.py --config config.yaml --steps 3 4  # only specific steps
+    python run_all.py --config config.yaml --steps 2 3  # skip fetch step
 """
 
 import argparse
 import subprocess
 import sys
-from pathlib import Path
-
 
 STEPS = {
     1: ("pipeline/01_fetch_and_segment.py", "Fetch annotations & build labels.zarr"),
-    2: ("pipeline/02_track.py",             "Run ultrack ILP tracking"),
-    3: ("pipeline/03_assign_clones.py",     "Proximity clone assignment"),
-    4: ("pipeline/04_gallery.py",           "Generate gallery"),
+    2: ("pipeline/02_assign_clones.py",     "Proximity clone assignment"),
+    3: ("pipeline/03_gallery.py",           "Generate gallery"),
 }
 
 
@@ -38,7 +35,7 @@ def main():
     parser.add_argument("--well", default=None,
                         help="Single well to process (default: all wells in config)")
     parser.add_argument("--steps", nargs="+", type=int, default=list(STEPS.keys()),
-                        help="Which steps to run (default: 1 2 3 4)")
+                        help="Which steps to run (default: 1 2 3)")
     args = parser.parse_args()
 
     import yaml

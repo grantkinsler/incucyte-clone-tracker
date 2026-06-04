@@ -14,15 +14,15 @@ paths:
 # NimbusImage connection (credentials read from environment variables
 # NI_API_URL and NI_API_KEY, set in ~/.zshrc or ~/.bashrc).
 # Only needed for step 01 (fetch annotations). Skip if you already have
-# a labels.zarr from another source.
+# a labels.zarr from another segmentation source.
 nimbusimage:
   dataset_folder_id: "YOUR_DATASET_FOLDER_ID"
   annotation_tag: "cellpose2_cell"
 
 # Wells to process.
-# xy_index: the XY position index used in NimbusImage filenames (0-based).
-# skip_phase_indices: sorted indices of phase images to exclude from the
-#   time series (e.g. a timepoint where annotation failed).
+# xy_index: XY position index in NimbusImage filenames (0-based).
+# skip_phase_indices: sorted indices of phase images to exclude
+#   (e.g. a timepoint where annotation failed).
 wells:
   A1:
     xy_index: 0
@@ -32,17 +32,8 @@ wells:
 
 segmentation:
   image_shape: [12480, 12480]   # [H, W] of each phase image in pixels
-
-tracking:
-  sigma: 20.0            # Gaussian distance weight σ (px)
-  min_area: 80           # minimum cell area in px²
-  max_area: 50000        # maximum cell area in px²
-  max_distance: 200.0    # maximum linking distance (px)
-  max_neighbors: 10
-  division_weight: -0.15
-  appear_weight: -0.05
-  disappear_weight: -0.05
-  node_prob_reward: 0.05
+  min_area: 80                  # minimum cell area in px² (filters debris)
+  max_area: 50000               # maximum cell area in px²
 
 clones:
   merge_dist: 60      # px — t=0 cells within this radius merged into one clone

@@ -1,10 +1,10 @@
 """
-Step 3 — Proximity-based clone assignment with automatic stage-shift correction.
+Step 2 — Proximity-based clone assignment with automatic stage-shift correction.
 
-At t=0, founder cells are identified from tracks.csv and clustered via
-union-find (cells within MERGE_DIST px form one clone).  From t=1 onward,
-every segmented cell is assigned to the nearest clone centroid from the
-previous timepoint.  Clone centroids update each timepoint.
+At t=0, founder cells are read directly from labels.zarr[0] via regionprops
+and clustered via union-find (cells within merge_dist px form one clone).
+From t=1 onward, every segmented cell is assigned to the nearest clone
+centroid from the previous timepoint.  Clone centroids update each timepoint.
 
 Before assignment, bulk stage shifts are detected between every consecutive
 frame pair via FFT cross-correlation on a downsampled cell-density image.
@@ -12,7 +12,7 @@ Transitions with |shift| > shift_threshold px are corrected by offsetting
 the clone centroids before querying.
 
 Usage:
-    python pipeline/03_assign_clones.py --config config.yaml --well A3
+    python pipeline/02_assign_clones.py --config config.yaml --well A3
 """
 
 import argparse
@@ -100,15 +100,20 @@ def main():
     del density_maps
 
     # ------------------------------------------------------------------
-    # t=0 founder clustering via union-find
+    # t=0 founder detection directly from labels.zarr[0]
     # ------------------------------------------------------------------
-    tracks_file = output_dir / "tracks.csv"
-    df = pd.read_csv(tracks_file)
-    t0 = df[df["t"] == 0].copy()
-    t0_tracks = t0["track_id"].values
-    t0_yx = t0[["y", "x"]].values
+    min_area = cfg["segmentation"].get("min_area", 80)
+    max_area = cfg["segmentation"].get("max_area", 50000)
 
-    _uf = {tid: tid for tid in t0_tracks}
+    frame0 = np.array(labels_store[0])
+    props0 = [p for p in regionprops(frame0)
+              if min_area <= p.area <= max_area]
+    t0_labels = np.array([p.label for p in props0])
+    t0_yx     = np.array([p.centroid for p in props0])
+    del frame0
+
+    # Union-find: merge isolated pairs within MERGE_DIST into one clone
+    _uf = {lbl: lbl for lbl in t0_labels}
 
     def _find(x):
         while _uf[x] != x:
@@ -128,39 +133,25 @@ def main():
         )
         for i, j in tree0.query_pairs(r=MERGE_DIST):
             if neighbor_counts[i] == 1 and neighbor_counts[j] == 1:
-                _union(t0_tracks[i], t0_tracks[j])
+                _union(t0_labels[i], t0_labels[j])
 
-    roots = sorted({_find(tid) for tid in t0_tracks})
+    roots = sorted({_find(lbl) for lbl in t0_labels})
     root_to_clone = {r: i for i, r in enumerate(roots)}
-    t0_clone_id = {tid: root_to_clone[_find(tid)] for tid in t0_tracks}
+    t0_clone_id = {lbl: root_to_clone[_find(lbl)] for lbl in t0_labels}
     n_clones = len(roots)
-    print(f"t=0: {len(t0_tracks):,} cells → {n_clones:,} clones "
-          f"({len(t0_tracks) - n_clones} pairs merged)")
+    print(f"t=0: {len(t0_labels):,} cells → {n_clones:,} clones "
+          f"({len(t0_labels) - n_clones} pairs merged)")
 
-    # ------------------------------------------------------------------
-    # Assign t=0 labels
-    # ------------------------------------------------------------------
-    frame0 = np.array(labels_store[0])
+    # Build t=0 call rows and initialise clone centroids
     call_rows = []
-
-    for tid, (cy, cx) in zip(t0_tracks, t0_yx):
-        cid = t0_clone_id[tid]
-        ry, rx = int(round(cy)), int(round(cx))
-        best_dist2, lbl = float("inf"), 0
-        for dr in range(-8, 9):
-            for dc in range(-8, 9):
-                py = int(np.clip(ry + dr, 0, H - 1))
-                px = int(np.clip(rx + dc, 0, W - 1))
-                v = int(frame0[py, px])
-                if v > 0 and dr * dr + dc * dc < best_dist2:
-                    best_dist2, lbl = dr * dr + dc * dc, v
+    t0_pts: dict = defaultdict(list)
+    for prop, lbl in zip(props0, t0_labels):
+        cy, cx = prop.centroid
+        cid = t0_clone_id[lbl]
         call_rows.append({"clone_id": cid, "t": 0, "y": cy, "x": cx,
                            "label_id": lbl, "source": "t0"})
-    del frame0
+        t0_pts[cid].append([cy, cx])
 
-    t0_pts: dict = defaultdict(list)
-    for row in call_rows:
-        t0_pts[row["clone_id"]].append([row["y"], row["x"]])
     clone_centroids = {cid: np.mean(pts, axis=0) for cid, pts in t0_pts.items()}
     print(f"  t=0: {len(call_rows):,} founder cells assigned")
 

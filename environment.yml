@@ -14,5 +14,4 @@ dependencies:
   - pyyaml
   - pip
   - pip:
-    - ultrack==0.7.2
     - nimbusimage==0.1.1
