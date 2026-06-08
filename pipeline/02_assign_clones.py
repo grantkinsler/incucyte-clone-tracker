@@ -102,8 +102,10 @@ def main():
     # ------------------------------------------------------------------
     # t=0 founder detection directly from labels.zarr[0]
     # ------------------------------------------------------------------
-    min_area = cfg["segmentation"].get("min_area", 80)
-    max_area = cfg["segmentation"].get("max_area", 50000)
+    well_cfg  = cfg["wells"][well]
+    min_area  = well_cfg.get("min_area", cfg["segmentation"].get("min_area", 80))
+    max_area  = well_cfg.get("max_area", cfg["segmentation"].get("max_area", 50000))
+    print(f"Area filter: min={min_area}  max={max_area}")
 
     frame0 = np.array(labels_store[0])
     props0 = [p for p in regionprops(frame0)
