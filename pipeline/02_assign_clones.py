@@ -1,22 +1,28 @@
 """
 Step 2 — Proximity-based clone assignment with automatic stage-shift correction.
 
-At t=0, founder cells are read directly from labels.zarr[0] via regionprops
-and clustered via union-find (cells within merge_dist px form one clone).
-From t=1 onward, every segmented cell is assigned to the nearest clone
-centroid from the previous timepoint.  Clone centroids update each timepoint.
+Founders are detected across an init window of n_init_frames starting at
+init_timepoint (default: 1 frame at t=0).  Within each init frame, isolated
+cell pairs within merge_dist px are merged via union-find.  Across init frames,
+cells from different frames within max_radius px are connected as the same cell
+(handles segmentation misses in the early timepoints).  All connected cells
+across the init window share one clone_id.
+
+From the first post-init timepoint onward, every segmented cell is assigned to
+the nearest individual cell from the previous `lookback` timepoints
+(nearest-cell, not nearest-centroid).
 
 Before assignment, bulk stage shifts are detected between every consecutive
 frame pair via FFT cross-correlation on a downsampled cell-density image.
 Transitions with |shift| > shift_threshold px are corrected by offsetting
-the clone centroids before querying.
+the previous-timepoint cell positions before querying.
 
 Usage:
     python pipeline/02_assign_clones.py --config config.yaml --well A3
 """
 
 import argparse
-from collections import defaultdict
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -74,6 +80,9 @@ def main():
     MAX_RADIUS      = ccfg["max_radius"]
     SHIFT_THRESHOLD = ccfg["shift_threshold"]
     DS              = ccfg["shift_downsample"]
+    LOOKBACK        = ccfg.get("lookback", 1)
+    INIT_T          = ccfg.get("init_timepoint", 0)
+    N_INIT_FRAMES   = ccfg.get("n_init_frames", 1)
 
     labels_store = zarr.open(str(output_dir / "labels.zarr"), mode="r")
     T = labels_store.shape[0]
@@ -100,22 +109,45 @@ def main():
     del density_maps
 
     # ------------------------------------------------------------------
-    # t=0 founder detection directly from labels.zarr[0]
+    # Multi-frame founder detection: INIT_T .. INIT_T + N_INIT_FRAMES - 1
     # ------------------------------------------------------------------
     well_cfg  = cfg["wells"][well]
     min_area  = well_cfg.get("min_area", cfg["segmentation"].get("min_area", 80))
     max_area  = well_cfg.get("max_area", cfg["segmentation"].get("max_area", 50000))
-    print(f"Area filter: min={min_area}  max={max_area}")
+    INIT_END  = min(INIT_T + N_INIT_FRAMES, T)
+    print(f"Init window: t={INIT_T}..{INIT_END-1} ({INIT_END-INIT_T} frame(s))  "
+          f"Area filter: min={min_area}  max={max_area}")
 
-    frame0 = np.array(labels_store[0])
-    props0 = [p for p in regionprops(frame0)
-              if min_area <= p.area <= max_area]
-    t0_labels = np.array([p.label for p in props0])
-    t0_yx     = np.array([p.centroid for p in props0])
-    del frame0
+    # Collect all cells from the init window.
+    # Coordinates are stored in two forms:
+    #   (cy, cx)     — original frame coordinates for call_rows / lookback_buf
+    #   (cy_ref, cx_ref) — shifted to INIT_T coordinate space for cross-frame union-find
+    init_cells   = []   # (t, label, cy, cx)
+    init_yx_ref  = []   # (cy_ref, cx_ref) in INIT_T space
 
-    # Union-find: merge isolated pairs within MERGE_DIST into one clone
-    _uf = {lbl: lbl for lbl in t0_labels}
+    for t_i in range(INIT_T, INIT_END):
+        frame_i = np.array(labels_store[t_i])
+        props_i = [p for p in regionprops(frame_i) if min_area <= p.area <= max_area]
+        del frame_i
+
+        # Cumulative stage correction from INIT_T up to t_i
+        cum_dy, cum_dx = 0.0, 0.0
+        for t_c in range(INIT_T + 1, t_i + 1):
+            if t_c in stage_correction:
+                cum_dy += stage_correction[t_c][0]
+                cum_dx += stage_correction[t_c][1]
+
+        for p in props_i:
+            cy, cx = p.centroid
+            init_cells.append((t_i, p.label, cy, cx))
+            init_yx_ref.append([cy - cum_dy, cx - cum_dx])
+        print(f"  t={t_i}: {len(props_i):,} cells")
+
+    n_init = len(init_cells)
+    init_yx_ref = np.array(init_yx_ref, dtype=np.float64) if n_init > 0 else np.empty((0, 2))
+
+    # Union-find over all init cells (integer indices 0..n_init-1)
+    _uf = list(range(n_init))
 
     def _find(x):
         while _uf[x] != x:
@@ -128,76 +160,109 @@ def main():
         if ra != rb:
             _uf[rb] = ra
 
-    if len(t0_yx) > 0:
-        tree0 = cKDTree(t0_yx)
-        neighbor_counts = np.array(
-            [len(tree0.query_ball_point(p, r=MERGE_DIST)) - 1 for p in t0_yx]
-        )
-        for i, j in tree0.query_pairs(r=MERGE_DIST):
-            if neighbor_counts[i] == 1 and neighbor_counts[j] == 1:
-                _union(t0_labels[i], t0_labels[j])
+    if n_init > 0:
+        # Same-frame: merge isolated pairs within MERGE_DIST (existing behavior)
+        for t_i in range(INIT_T, INIT_END):
+            fidxs = [i for i, c in enumerate(init_cells) if c[0] == t_i]
+            if len(fidxs) < 2:
+                continue
+            fyx = init_yx_ref[fidxs]
+            tree_f = cKDTree(fyx)
+            nc = np.array([len(tree_f.query_ball_point(p, r=MERGE_DIST)) - 1 for p in fyx])
+            for ii, jj in tree_f.query_pairs(r=MERGE_DIST):
+                if nc[ii] == 1 and nc[jj] == 1:
+                    _union(fidxs[ii], fidxs[jj])
 
-    roots = sorted({_find(lbl) for lbl in t0_labels})
-    root_to_clone = {r: i for i, r in enumerate(roots)}
-    t0_clone_id = {lbl: root_to_clone[_find(lbl)] for lbl in t0_labels}
+        # Cross-frame: connect cells from different frames within MAX_RADIUS
+        # (same physical cell seen in multiple init frames)
+        if N_INIT_FRAMES > 1:
+            tree_all = cKDTree(init_yx_ref)
+            for i, j in tree_all.query_pairs(r=MAX_RADIUS):
+                if init_cells[i][0] != init_cells[j][0]:
+                    _union(i, j)
+
+    roots = sorted({_find(i) for i in range(n_init)})
+    root_to_clone = {r: cid for cid, r in enumerate(roots)}
+    cell_clone_id = [root_to_clone[_find(i)] for i in range(n_init)]
     n_clones = len(roots)
-    print(f"t=0: {len(t0_labels):,} cells → {n_clones:,} clones "
-          f"({len(t0_labels) - n_clones} pairs merged)")
+    n_same_frame_merged = n_init - len({_find(i) for i in range(n_init) if
+                                        any(init_cells[j][0] == init_cells[i][0]
+                                            for j in range(n_init) if j != i and _find(j) == _find(i))})
+    print(f"Init window: {n_init:,} cells → {n_clones:,} clones")
 
-    # Build t=0 call rows and initialise clone centroids
+    # Build call rows for all init frames; seed lookback_buf in chronological order
     call_rows = []
-    t0_pts: dict = defaultdict(list)
-    for prop, lbl in zip(props0, t0_labels):
-        cy, cx = prop.centroid
-        cid = t0_clone_id[lbl]
-        call_rows.append({"clone_id": cid, "t": 0, "y": cy, "x": cx,
-                           "label_id": lbl, "source": "t0"})
-        t0_pts[cid].append([cy, cx])
+    lookback_buf: deque = deque(maxlen=LOOKBACK)
 
-    clone_centroids = {cid: np.mean(pts, axis=0) for cid, pts in t0_pts.items()}
-    print(f"  t=0: {len(call_rows):,} founder cells assigned")
+    for t_i in range(INIT_T, INIT_END):
+        t_yx, t_cid = [], []
+        for i, (t, lbl, cy, cx) in enumerate(init_cells):
+            if t != t_i:
+                continue
+            cid = cell_clone_id[i]
+            call_rows.append({"clone_id": cid, "t": t_i, "y": cy, "x": cx,
+                               "label_id": lbl, "source": "init"})
+            t_yx.append([cy, cx])
+            t_cid.append(cid)
+        t_yx_arr  = np.array(t_yx,  dtype=np.float64) if t_yx  else np.empty((0, 2))
+        t_cid_arr = np.array(t_cid, dtype=int)         if t_cid else np.empty(0, dtype=int)
+        lookback_buf.append((t_yx_arr, t_cid_arr))
+        print(f"  t={t_i}: {len(t_yx):,} init cells assigned")
 
     # ------------------------------------------------------------------
-    # Proximity assignment t=1..T-1
+    # Proximity assignment INIT_END..T-1  (nearest individual cell, lookback)
     # ------------------------------------------------------------------
-    print(f"Proximity assignment t=1..{T-1} (MAX_RADIUS={MAX_RADIUS}px) …")
-    for t in range(1, T):
+    print(f"Proximity assignment t={INIT_END}..{T-1} "
+          f"(MAX_RADIUS={MAX_RADIUS}px, nearest-cell, lookback={LOOKBACK}) …")
+    for t in range(INIT_END, T):
         frame = np.array(labels_store[t])
         if not np.any(frame > 0):
             print(f"  t={t}: empty — skipped")
+            lookback_buf.append((np.empty((0, 2)), np.empty(0, dtype=int)))
             del frame
             continue
 
         props = regionprops(frame)
         correction = stage_correction.get(t, (0, 0))
-        cid_list = np.array(list(clone_centroids.keys()), dtype=int)
-        centroid_arr = np.array([clone_centroids[c] for c in cid_list])
-        if correction != (0, 0):
-            centroid_arr = centroid_arr + np.array(correction)
 
-        kdtree = cKDTree(centroid_arr)
+        # Stack all cells in the lookback window.
+        # Apply the current stage correction to ALL of them — the approximation
+        # error for older frames is <30 px, well below MAX_RADIUS.
+        yx_parts  = [f[0] for f in lookback_buf if len(f[0]) > 0]
+        cid_parts = [f[1] for f in lookback_buf if len(f[1]) > 0]
+        query_yx  = np.vstack(yx_parts)  if yx_parts  else np.empty((0, 2))
+        query_cid = np.concatenate(cid_parts) if cid_parts else np.empty(0, dtype=int)
+
+        if correction != (0, 0):
+            query_yx = query_yx + np.array(correction, dtype=np.float64)
+        kdtree = cKDTree(query_yx)
+
         cell_yx = np.array([p.centroid for p in props])
         dists, idxs = kdtree.query(cell_yx, k=1)
 
-        new_pts: dict = defaultdict(list)
+        new_yx  = []
+        new_cid = []
         n_assigned = 0
         for prop, dist, idx in zip(props, dists, idxs):
             cy, cx = prop.centroid
             if dist <= MAX_RADIUS:
-                cid = int(cid_list[idx])
+                cid = int(query_cid[idx])
                 call_rows.append({"clone_id": cid, "t": t, "y": cy, "x": cx,
                                    "label_id": prop.label, "source": "proximity"})
-                new_pts[cid].append([cy, cx])
+                new_yx.append([cy, cx])
+                new_cid.append(cid)
                 n_assigned += 1
             else:
                 call_rows.append({"clone_id": -1, "t": t, "y": cy, "x": cx,
                                    "label_id": prop.label, "source": "unassigned"})
 
-        for cid, pts in new_pts.items():
-            clone_centroids[cid] = np.mean(pts, axis=0)
+        new_yx_arr  = np.array(new_yx,  dtype=np.float64) if new_yx  else np.empty((0, 2))
+        new_cid_arr = np.array(new_cid, dtype=int)         if new_cid else np.empty(0, dtype=int)
+        lookback_buf.append((new_yx_arr, new_cid_arr))
 
         del frame
-        corr_str = f"  [corrected dy={correction[0]:+.0f} dx={correction[1]:+.0f}]" if correction != (0, 0) else ""
+        corr_str = (f"  [corrected dy={correction[0]:+.0f} dx={correction[1]:+.0f}]"
+                    if correction != (0, 0) else "")
         print(f"  t={t}: {n_assigned:,}/{len(props):,} assigned "
               f"({len(props)-n_assigned:,} unassigned){corr_str}", flush=True)
 
@@ -231,10 +296,11 @@ def main():
     print(f"\nUnassigned cells per timepoint:")
     unassigned = calls[calls["clone_id"] == -1]
     for t in range(T):
-        n = (unassigned["t"] == t).sum()
+        n     = (unassigned["t"] == t).sum()
         total = (calls["t"] == t).sum()
         if total > 0:
-            print(f"  t={t}: {n:,}/{total:,} unassigned ({100*n/total:.1f}%)")
+            tag = " [init]" if t < INIT_END else ""
+            print(f"  t={t}: {n:,}/{total:,} unassigned ({100*n/total:.1f}%){tag}")
 
 
 if __name__ == "__main__":
